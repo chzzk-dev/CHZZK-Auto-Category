@@ -6,6 +6,8 @@ import subprocess
 import base64
 import copy
 import time
+import threading
+from normalization import normalized_name
 from scheduling import bounded_minutes
 import ctypes
 from ctypes import wintypes
@@ -417,3 +419,75 @@ def ensure_start_menu_shortcut(executable=None):
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), check=False,
     )
     return result.returncode == 0 and shortcut.exists()
+
+
+# Search results are for browsing only. They never authorize a category change.
+_game_index_lock = threading.Lock()
+
+
+def _game_rows(rows):
+    games = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get('categoryType') != 'GAME':
+            continue
+        cid, title = row.get('categoryId'), row.get('categoryValue')
+        if isinstance(cid, str) and cid.strip() and isinstance(title, str) and title.strip():
+            games[cid.strip()] = {'categoryId': cid.strip(), 'categoryValue': title.strip(), 'categoryType': 'GAME'}
+    return games
+
+
+def _read_games(path):
+    try:
+        rows = json.loads(path.read_text(encoding='utf-8')).get('data')
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return _game_rows(rows) if isinstance(rows, list) else {}
+
+
+def remember_game_results(rows):
+    """Persist only public GAME identifiers and titles, never queries or account data."""
+    incoming = _game_rows(rows)
+    if not incoming:
+        return
+    try:
+        with _game_index_lock:
+            path = data_dir() / 'game_search.json'
+            games = _read_games(path)
+            if all(games.get(cid) == row for cid, row in incoming.items()):
+                return
+            for cid, item in incoming.items():
+                games.pop(cid, None)
+                games[cid] = item
+            temp = path.with_suffix('.tmp')
+            temp.write_text(json.dumps({'data': list(games.values())[-10000:]},
+                                       ensure_ascii=False), encoding='utf-8')
+            temp.replace(path)
+    except OSError:
+        # A read-only cache must not interrupt detection.
+        return
+
+
+def load_game_list():
+    games = _read_games(chzzk_catalog_cache_file())
+    games.update(_read_games(data_dir() / 'game_search.json'))
+    return sorted(games.values(), key=lambda row: (row['categoryValue'].casefold(), row['categoryId']))
+
+
+def unique_game_titles():
+    # Category IDs often encode the English title. Do not pick between collisions.
+    titles = {}
+    for row in load_game_list():
+        key = normalized_name(row['categoryId'])
+        if key:
+            titles[key] = row['categoryValue'] if key not in titles else ''
+    return titles
+
+
+def filter_games(rows, query):
+    if not query.strip():
+        return rows
+    term = normalized_name(query)
+    if not term:
+        return []
+    return [row for row in rows if term in normalized_name(row['categoryId'])
+            or term in normalized_name(row['categoryValue'])]

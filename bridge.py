@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from version import APP_VERSION
+from storage import filter_games, load_game_list
 
 
 class BridgeError(RuntimeError):
@@ -96,6 +97,8 @@ class LocalExtensionBridge:
     def __init__(self, host='127.0.0.1', port=5000, extension_id=''):
         self.host = host
         self.port = int(port)
+        self._games = {}
+        self._games_lock = threading.Lock()
         self.extension_id = str(extension_id or '').strip()
         self.commands = queue.Queue()
         self.results = {}
@@ -268,9 +271,46 @@ class LocalExtensionBridge:
                 self._cors()
                 self.end_headers()
 
+            def _get_games(self, parsed):
+                # Local readers must never register as the browser extension.
+                port = self.server.server_port
+                if (self.client_address[0] != '127.0.0.1'
+                        or self.headers.get('Host') not in (f'127.0.0.1:{port}', f'localhost:{port}')
+                        or self.headers.get('Origin')
+                        or self.headers.get('Sec-Fetch-Site', 'none') not in ('none', 'same-origin')):
+                    self._json(403, {'error': '로컬 요청만 허용됩니다.'})
+                    return
+                if parsed.path == '/api/v1/games/running':
+                    with bridge._games_lock:
+                        items = list(bridge._games.values())
+                    self._json(200, {'total': len(items), 'items': items})
+                    return
+                try:
+                    params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=3, errors='strict')
+                    if any(k not in ('q', 'limit', 'offset') or len(v) != 1 for k, v in params.items()):
+                        raise ValueError
+                    query = params.get('q', [''])[0].strip()
+                    limit = int(params.get('limit', ['50'])[0])
+                    offset = int(params.get('offset', ['0'])[0])
+                    if len(query) > 100 or not 1 <= limit <= 200 or offset < 0:
+                        raise ValueError
+                except ValueError:
+                    self._json(400, {'error': 'q 최대 100자, limit 1~200, offset 0 이상'})
+                    return
+                try:
+                    rows = filter_games(load_game_list(), query)
+                except OSError:
+                    self._json(503, {'error': '게임 목록을 읽을 수 없습니다.'})
+                    return
+                self._json(200, {'total': len(rows), 'items': rows[offset:offset + limit]})
+
             def do_GET(self):
                 parsed = urlparse(self.path)
                 path = parsed.path
+
+                if path in ('/api/v1/games', '/api/v1/games/running'):
+                    self._get_games(parsed)
+                    return
 
                 # The log viewer is intentionally available to the local browser only.
                 # The HTTP server itself is bound to 127.0.0.1, so it is not exposed
@@ -403,6 +443,23 @@ class LocalExtensionBridge:
         self.thread = threading.Thread(target=self.server.serve_forever, name='ChzzkLocalBridge', daemon=True)
         self.thread.start()
         self.add_log(f'로컬 브리지 시작 · http://{self.host}:{self.port} · 로그 /log')
+
+    def remove_game(self, key):
+        with self._games_lock:
+            self._games.pop(key, None)
+
+    def update_game(self, state):
+        if not state['running']:
+            self.remove_game(state['key'])
+            return
+        with self._games_lock:
+            self._games[state['key']] = {
+                'name': state.get('localized_name') or state['game_name'],
+                'originalName': state['game_name'],
+                'categoryId': state.get('category_id', ''),
+                'categoryValue': state.get('category_name', ''),
+                'stage': state['stage'],
+            }
 
     def stop(self):
         server = self.server

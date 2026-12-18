@@ -3,16 +3,18 @@ import os
 import threading
 import time
 from PySide6.QtCore import QThread, Signal
-from api import ChzzkAPI, APIError
+from api import ChzzkAPI, APIError, contains_hangul
 from core import Rule, Gate, select_rule
 from autodetect import (DiscordAutoMapper, serialize_rules, cleanup_auto_mappings,
                         is_ignored_process, detectable_running_processes, game_process_details,
                         category_choice_process_key, game_rule_processes, migrate_riot_rules,
-                        TFT_EXECUTABLES)
+                        TFT_EXECUTABLES, LOCALIZED_SEARCH_OVERRIDES)
 from process_detect import process_names as snapshot_process_names
-from storage import discord_cache_file, data_dir, get_steam_api_key, save_steam_api_key, steam_environment_key
+from storage import (discord_cache_file, data_dir, get_steam_api_key, save_steam_api_key,
+                     steam_environment_key, unique_game_titles)
+from normalization import normalized_name
 from steam_lookup import SteamResolver, SteamLookupError, valid_key
-from automation import MatchingPipeline, VerifiedCache, choose_representative
+from automation import MatchingPipeline, VerifiedCache, choose_representative, game_key
 from datetime import datetime
 from dataclasses import asdict
 from chzzk_open import ChzzkOpenAPI, ChzzkOpenAPIError
@@ -107,10 +109,10 @@ class Worker(QThread):
 
     def observe_matching(self, game, process, stage, **fields):
         # Observe per-game state; no search results are shared across game identities.
-        old = self.pipeline.states.get(str(game.get('id') or __import__('normalization').normalized_name(game.get('name')) or process.casefold()))
+        old = self.pipeline.states.get(game_key(game, process))
         previous = old.stage if old else None
         fields.update(steam_appid=int(game.get('steam_appid') or 0),
-                      localized_name=game.get('steam_name_ko', ''),
+                      localized_name=game.get('steam_name_ko') or (old.localized_name if old and old.running else ''),
                       detection_source=('실행 파일 호환 감지' if game.get('_source') == 'compatibility'
                                         else 'Discord + Steam' if game.get('steam_appid') else 'Discord 게임 목록'))
         self.pipeline.transition(game, process, stage, **fields)
@@ -210,7 +212,8 @@ class Worker(QThread):
         if rule in manual:
             if self.validate_rule(rule, force=True):
                 self.pipeline.transition(self.rule_game(rule), rule.process, '연결 완료',
-                                         category_id=rule.category_id, category_name=rule.category_name)
+                                         category_id=rule.category_id, category_name=rule.category_name,
+                                         category_type=rule.category_type)
             return
         found, unresolved = self.mapper.discover(self.processes, [r for r in self.effective_rules() if r != rule],
                                                   lambda q: self.client().search(q, self.chzzk_open))
@@ -262,6 +265,10 @@ class Worker(QThread):
         self.commands.put((name, value))
 
     def emit(self, kind, **data):
+        if kind == 'pipeline_state' and hasattr(self.bridge, 'update_game'):
+            self.bridge.update_game(data['data'])
+        elif kind == 'pipeline_remove' and hasattr(self.bridge, 'remove_game'):
+            self.bridge.remove_game(data['key'])
         self.event.emit({'kind': kind, **data})
 
     def status(self, text):
@@ -309,23 +316,46 @@ class Worker(QThread):
         return self.processes
 
     def publish_running_games(self):
-        manual = [Rule(**r) for r in self.config.get('rules', [])]
+        active = {p.casefold() for p in self.processes}
+        covered = set()
+        # Use the same identity as scan() for saved rules, including Discord IDs.
+        for rule in self.effective_rules():
+            names = {p.casefold() for p in rule.processes}
+            if not active.intersection(names) or covered.intersection(names):
+                continue
+            covered.update(names)
+            game = self.rule_game(rule)
+            state = self.pipeline.states.get(game_key(game, rule.process))
+            if (state is None or not state.running or
+                    (state.category_type, state.category_id, state.category_name) !=
+                    (rule.category_type, rule.category_id, rule.category_name)):
+                self.pipeline.transition(game, rule.process, '감지됨',
+                                         category_id=rule.category_id, category_name=rule.category_name,
+                                         category_type=rule.category_type)
+
+        # Only read the local list for newly detected games. A title hint must
+        # never enter the matcher, verified cache or broadcast change queue.
+        catalog = None
         for process in detectable_running_processes(self.processes, self.mapper.entries):
+            if process.casefold() in covered:
+                continue
             choices = self.mapper.entries.get(process.casefold(), [])
-            chosen = next((r for r in manual if process.casefold() in {p.casefold() for p in r.processes}), None)
             game = dict(choices[0]) if len(choices) == 1 else {'name': ' / '.join(g.get('name', '') for g in choices)}
-            if chosen:
-                game = {'name': chosen.game_name or chosen.category_name, 'processes': chosen.processes}
-            key = __import__('automation').game_key(game, process)
-            state = self.pipeline.states.get(key)
+            state = self.pipeline.states.get(game_key(game, process))
             if state is None or not state.running:
-                self.pipeline.transition(game, process, '감지됨')
-        for r in manual:
-            if any(p.casefold() in {n.casefold() for n in self.processes} for p in r.processes):
-                game = {'name': r.game_name or r.category_name, 'processes': r.processes}
-                key = __import__('automation').game_key(game, r.process)
-                if key not in self.pipeline.states or not self.pipeline.states[key].running:
-                    self.pipeline.transition(game, r.process, '감지됨')
+                title = ''
+                if len(choices) == 1:
+                    preset = LOCALIZED_SEARCH_OVERRIDES.get(process.casefold())
+                    if preset:
+                        title = preset[0]
+                    elif not contains_hangul(game.get('name')):
+                        if catalog is None:
+                            try:
+                                catalog = unique_game_titles()
+                            except OSError:
+                                catalog = {}
+                        title = catalog.get(normalized_name(game.get('name')), '')
+                self.pipeline.transition(game, process, '감지됨', localized_name=title if contains_hangul(title) else '')
 
     def running_game_processes(self):
         """Return currently-running executables from the supported game index.
@@ -506,7 +536,8 @@ class Worker(QThread):
             return
         stage = '적용 완료' if self.gate.applied == rule.key else '적용 대기'
         state = self.pipeline.transition(game, rule.process, stage, category_id=rule.category_id,
-                                         category_name=rule.category_name, confidence_label='검색 결과 ID 검증 완료',
+                                         category_name=rule.category_name, category_type=rule.category_type,
+                                         confidence_label='검색 결과 ID 검증 완료',
                                          verified_at=datetime.now().isoformat(timespec='seconds'), representative=True)
         for other in self.pipeline.states.values():
             if other is not state and other.representative:
@@ -540,6 +571,27 @@ class Worker(QThread):
             self.status(f'재요청 대기 · {rule.category_name}')
         else:
             self.status(f'실행 확인 중 · {rule.process} → {rule.category_name}')
+
+    def browse_categories(self, request, keyword):
+        # A standalone reader cannot access Studio or change broadcast settings.
+        standalone = not self.config.get('channel')
+        client = None
+        try:
+            client = ChzzkAPI(None, None) if standalone else self.client()
+            client.cancelled = self.cancel.is_set
+            if keyword:
+                rows = self.mapper._cached_search(keyword, lambda q: client.search(q, self.chzzk_open))
+                rows = [row for row in rows if row.get('categoryType') == 'GAME']
+            else:
+                client.load_category_catalog(force=True)
+                self.mapper.clear_search_cache()
+                rows = None
+            self.emit('game_catalog', request=request, data=rows, offline=bool(client.catalog_retry_at and not keyword))
+        except (APIError, ValueError, RuntimeError, OSError) as error:
+            self.emit('game_catalog', request=request, error=str(error))
+        finally:
+            if standalone and client is not None:
+                client.close()
 
     def command(self, name, value):
         if name == 'stop':
@@ -579,6 +631,8 @@ class Worker(QThread):
         elif name == 'check':
             current = self.client().settings()
             self.emit('checked', text='연결 성공 · ' + str((current.get('category') or {}).get('categoryValue', '카테고리 없음')), category_name=str((current.get('category') or {}).get('categoryValue') or '카테고리 없음'))
+        elif name == 'game_catalog':
+            self.browse_categories(value['request'], value['keyword'])
         elif name == 'search':
             data = self.mapper._cached_search(value['keyword'], lambda query: self.client().search(query, self.chzzk_open))
             self.emit('search', request=value['request'], data=data,

@@ -26,6 +26,7 @@ class GameState:
     generation: int = 0
     category_id: str = ''
     category_name: str = ''
+    category_type: str = 'GAME'
     confidence_label: str = '아직 검증하지 않음'
     verified_at: str = ''
     last_detected_at: str = ''
@@ -103,8 +104,9 @@ class MatchingPipeline:
             self.active = active
             for state in self.states.values():
                 running = bool(active & {p.casefold() for p in state.processes or (state.process,)})
-                if state.running != running:
-                    state.running = running
+                # A new session starts in publish_running_games with fresh metadata.
+                if state.running and not running:
+                    state.running = False
                     state.representative = False
                     self.emit('pipeline_state', data=asdict(state))
 
@@ -113,7 +115,14 @@ class MatchingPipeline:
             raise ValueError('알 수 없는 처리 상태입니다.')
         key = game_key(game, process)
         state = self.states.get(key)
-        if state is None:
+        if stage == '감지됨':
+            # A saved rule can first appear by name, then acquire its Discord ID
+            # when the executable index loads. Retire the placeholder immediately.
+            for old_key, old_state in list(self.states.items()):
+                if old_key != key and old_state.running and old_state.process.casefold() == process.casefold():
+                    self.states.pop(old_key)
+                    self.emit('pipeline_remove', key=old_key)
+        if state is None or stage == '감지됨':
             state = GameState(key, process, str(game.get('name') or process),
                               discord_name=str(game.get('discord_name', game.get('name') or '')))
             self.states[key] = state
@@ -130,6 +139,9 @@ class MatchingPipeline:
         state.last_detected_at = datetime.now().isoformat(timespec='seconds')
         for name, value in fields.items():
             setattr(state, name, value)
+        # Keep the original identity for matching and use the verified title for display.
+        if 'category_name' in fields and state.category_type == 'GAME' and any('가' <= c <= '힣' for c in state.category_name):
+            state.localized_name = state.category_name
         self.emit('pipeline_state', data=asdict(state))
         return state
 

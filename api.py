@@ -1,7 +1,7 @@
 import copy
 import json
 from pathlib import Path
-from storage import chzzk_catalog_cache_file
+from storage import chzzk_catalog_cache_file, remember_game_results
 from network_policy import retry_seconds
 import re
 import time
@@ -78,7 +78,8 @@ def build_payload(settings, rule):
 
 class ChzzkAPI:
     def __init__(self, channel, bridge):
-        self.channel = channel_id(channel)
+        # Only the public catalogue and Open API work without a channel.
+        self.channel = None if channel is None and bridge is None else channel_id(channel)
         self.bridge = bridge
         self.cancelled = lambda: False
         self.session = requests.Session()
@@ -401,9 +402,10 @@ class ChzzkAPI:
         )
         tried = set()
         checked = 0
+        studio_rows = []
         for candidate in candidates:
             if self.cancelled():
-                return
+                break
             korean = str(candidate.get('_koreanCandidate') or candidate.get('categoryValue') or '').strip()
             if not contains_hangul(korean):
                 continue
@@ -427,6 +429,8 @@ class ChzzkAPI:
                 continue
             valid = [row for row in rows if isinstance(row, dict) and
                      all(row.get(k) for k in ('categoryId', 'categoryType', 'categoryValue'))]
+            # The ranking cap does not limit which titles can be browsed.
+            studio_rows.extend(valid)
             for rank, row in enumerate(valid[:12]):
                 exact = (
                     str(row.get('categoryType')) == str(candidate.get('categoryType')) and
@@ -455,6 +459,8 @@ class ChzzkAPI:
                     discord_name=query,
                 )
 
+        return studio_rows
+
     def search_smart(self, keyword, official=None, limit=30):
         query = str(keyword or '').strip()
         if not query:
@@ -473,6 +479,7 @@ class ChzzkAPI:
                         row['_matchSource'] = 'CHZZK 공식 Open API'
                         row['_matchedKeyword'] = query
                         row['_smartScore'] = self._score_official_row(row, query, rank)
+                    remember_game_results(valid)
                     return valid[:limit]
             except Exception:
                 errors.append('공식 API 검색 실패')
@@ -492,8 +499,9 @@ class ChzzkAPI:
         # 3) Final Korean candidate verification with the Studio internal autocomplete.
         # This is where we obey CHZZK Studio's Korean-search behavior: English is never
         # sent to this endpoint.
+        studio_rows = []
         if merged:
-            self._studio_validate_korean_candidates(merged, query, limit=3)
+            studio_rows = self._studio_validate_korean_candidates(merged, query, limit=3)
         elif contains_hangul(query):
             # Manual Korean search can go straight to Studio when catalog lookup failed.
             try:
@@ -531,6 +539,7 @@ class ChzzkAPI:
             ),
             reverse=True,
         )
+        remember_game_results([*results, *studio_rows])
         return results[:max(1, int(limit))]
 
     def search(self, keyword, official=None):

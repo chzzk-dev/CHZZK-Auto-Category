@@ -1,5 +1,6 @@
 """Six persistent pages over the existing app controller and worker signals."""
 import copy
+import uuid
 from collections import deque
 from dataclasses import asdict
 from datetime import datetime
@@ -15,7 +16,7 @@ from app_icons import app_icon, set_button_icon
 from core import Rule
 from normalization import normalized_name, alias_conflicts
 from scheduling import HOUR_OPTIONS
-from storage import save_config, get_steam_api_key, data_dir
+from storage import save_config, get_steam_api_key, data_dir, load_game_list, filter_games
 from activity_stats import ActivityStats
 from theme import TOKENS
 from ui_components import ToggleSwitch, StatusRing, SettingsComboBox as QComboBox, FramelessDialog as QDialog
@@ -170,8 +171,8 @@ def settings_shell(content, save):
     return page
 
 
-class GameTableModel(QAbstractTableModel):
-    headers = ('게임', '실행 파일', '치지직 카테고리', '연결 방식', '상태', '작업')
+class RowTableModel(QAbstractTableModel):
+    headers = ()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -187,6 +188,17 @@ class GameTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
             return self.headers[section]
 
+    def replace(self, rows):
+        if rows == self.rows:
+            return
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+
+class GameTableModel(RowTableModel):
+    headers = ('게임', '실행 파일', '치지직 카테고리', '연결 방식', '상태', '작업')
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or not 0 <= index.row() < len(self.rows):
             return None
@@ -194,18 +206,108 @@ class GameTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.UserRole:
             return row
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
-            values = (row['game'], row['process'], row.get('category', '미확정'),
+            values = (row.get('localized_name') or row['game'], row['process'], row.get('category', '미확정'),
                       row['mode'], row['state'], '자세히')
             return values[index.column()]
         if role == Qt.ItemDataRole.DecorationRole and index.column() == 5:
             return app_icon('details', '#C7C4BC')
 
-    def replace(self, rows):
-        if rows == self.rows:
+
+class CatalogModel(RowTableModel):
+    headers = ('치지직 게임명', '카테고리 ID')
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if index.isValid() and role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return self.rows[index.row()][('categoryValue', 'categoryId')[index.column()]]
+
+
+class GameCatalogDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.worker = parent.worker
+        self.request = None
+        self.setWindowTitle('치지직 게임 목록')
+        self.resize(760, 580)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(12)
+        layout.addWidget(label('치지직 게임 목록', 'sectionTitle'))
+        layout.addWidget(label('감지와 검색으로 모은 게임입니다. 공개 목록을 갱신하면 현재 방송 중인 게임도 가져옵니다.'))
+        tools = QHBoxLayout()
+        self.query = QLineEdit()
+        self.query.setPlaceholderText('저장된 게임명 또는 ID로 찾기')
+        self.query.setMaxLength(100)
+        self.query.setClearButtonEnabled(True)
+        tools.addWidget(self.query, 1)
+        self.search = action('치지직 검색', lambda: self.fetch(self.query.text().strip()), 'search', True)
+        self.refresh = action('공개 목록 갱신', lambda: self.fetch(''), 'refresh')
+        tools.addWidget(self.search)
+        tools.addWidget(self.refresh)
+        layout.addLayout(tools)
+        self.model = CatalogModel(self)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        layout.addWidget(self.table, 1)
+        footer = QHBoxLayout()
+        self.status = label('')
+        footer.addWidget(self.status, 1)
+        footer.addWidget(action('닫기', self.accept, 'close'))
+        layout.addLayout(footer)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        self.query.returnPressed.connect(self.search.click)
+        self.query.textChanged.connect(self.filter_local)
+        self.worker.event.connect(self.on_event)
+        self.finished.connect(self.detach)
+        self.games = load_game_list()
+        self.filter_local()
+
+    def detach(self, *_):
+        self.worker.event.disconnect(self.on_event)
+
+    def filter_local(self):
+        query = self.query.text().strip()
+        self.search.setEnabled(bool(query) and self.request is None)
+        self.model.replace(filter_games(self.games, query))
+        self.status.setText(f'저장된 게임 {len(self.games):,}개 · 표시 {self.model.rowCount():,}개'
+                            if self.games else '게임을 검색하거나 공개 목록을 갱신해 주세요.')
+
+    def fetch(self, keyword):
+        self.request = uuid.uuid4().hex
+        self.query.setEnabled(False)
+        self.search.setEnabled(False)
+        self.refresh.setEnabled(False)
+        self.status.setText('치지직 검색 중…' if keyword else '공개 목록을 가져오는 중…')
+        self.worker.submit('game_catalog', {'request': self.request, 'keyword': keyword})
+
+    def on_event(self, event):
+        if (self.request is None and event['kind'] == 'pipeline_state'
+                and event['data'].get('stage') in ('연결 완료', '확인 필요', '검증 중')):
+            self.games = load_game_list()
+            if not self.query.text().strip():
+                self.filter_local()
             return
-        self.beginResetModel()
-        self.rows = rows
-        self.endResetModel()
+        if event['kind'] != 'game_catalog' or event.get('request') != self.request:
+            return
+        self.request = None
+        self.query.setEnabled(True)
+        self.refresh.setEnabled(True)
+        self.games = load_game_list()
+        self.filter_local()
+        if event.get('error'):
+            self.status.setText('기존 목록을 유지합니다. ' + event['error'])
+        elif event.get('offline'):
+            self.status.setText('서버에 연결하지 못해 저장된 목록을 표시합니다.')
+        elif event['data'] is not None:
+            # Remote search may return a localized title unrelated to the query text.
+            self.model.replace(event['data'])
+            self.status.setText(f'치지직 검색 결과 {self.model.rowCount():,}개 · 검색어를 지우면 전체 목록이 표시됩니다.')
 
 
 class ModernWindowMixin:
@@ -707,6 +809,7 @@ class ModernWindowMixin:
         self.game_filter.currentTextChanged.connect(self.refresh_table)
         row.addWidget(self.rule_filter, 1)
         row.addWidget(self.game_filter)
+        row.addWidget(action('치지직 게임 목록', self.show_game_catalog, 'search'))
         row.addWidget(action('게임 추가', lambda: self.edit_rule(new=True), 'add', True))
         row.addWidget(action('동기화', lambda: self.worker.submit('sync_auto'), 'refresh'))
         layout.addLayout(row)
@@ -782,6 +885,11 @@ class ModernWindowMixin:
         self.update_rule_selection_info()
         self.pages.addWidget(page)
 
+    def show_game_catalog(self):
+        dialog = GameCatalogDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def handle_empty_rules_action(self):
         if self.rule_filter.text().strip() or self.game_filter.currentIndex() != 0:
             self.rule_filter.clear()
@@ -815,9 +923,20 @@ class ModernWindowMixin:
             rows.append(dict(kind='runtime', index=-1, game=g.get('game_name') or g.get('process'),
                              process=g.get('process', ''), category=g.get('category_name', '미확정'),
                              mode='감지', state=g.get('stage', '감지됨'), running=True))
+        # Keep the canonical name for rule editing, aliases and English searches.
+        localized = {p.casefold(): g for g in self.runtime_games.values() if g.get('running')
+                     for p in g.get('processes') or [g.get('process', '')]}
+        for row in rows:
+            game = localized.get(row['process'].casefold(), {})
+            row['localized_name'] = game.get('localized_name', '')
+            row['original_name'] = game.get('discord_name', '')
+            if (not row['localized_name'] and row['kind'] == 'auto' and row['rule'].category_type == 'GAME'
+                    and any('가' <= c <= '힣' for c in row['category'])):
+                row['localized_name'] = row['category']
         q = self.rule_filter.text().strip().casefold()
         f = self.game_filter.currentText()
-        rows = [r for r in rows if (not q or q in ' '.join(str(r.get(k, '')) for k in ('game', 'process', 'category')).casefold())
+        search_fields = ('game', 'localized_name', 'original_name', 'process', 'category')
+        rows = [r for r in rows if (not q or q in ' '.join(str(r.get(k, '')) for k in search_fields).casefold())
                 and (f == '전체' or f == '자동 연결' and r['kind'] == 'auto'
                      or f == '수동 연결' and r['kind'] == 'manual' or f == '미확정' and r['state'] in ('확인 필요', '오류')
                      or f == '감지된 게임' and r['running'])]
@@ -1279,6 +1398,10 @@ class ModernWindowMixin:
             return
         if kind == 'pipeline_state' and hasattr(self, 'runtime_games'):
             data = event['data']
+            # The watcher may have shown an initial name before the Discord ID arrived.
+            for key, game in list(self.runtime_games.items()):
+                if game.get('provisional') and game['process'].casefold() == data['process'].casefold():
+                    self.runtime_games.pop(key)
             previous_running = self.game_log_running.get(data['key'], False)
             if data.get('running') and not previous_running:
                 self.append_log('[게임 감지] ' + str(data.get('localized_name') or data.get('game_name') or data.get('process')) + ' 실행 감지')
@@ -1295,7 +1418,7 @@ class ModernWindowMixin:
                 existing = next((x for x in self.runtime_games.values() if x.get('process', '').casefold() == process), None)
                 if existing is None:
                     key = normalized_name(details.get('name')) or process
-                    self.runtime_games.setdefault(key, {'key': key, 'process': process, 'game_name': details.get('name'), 'stage': '감지됨', 'running': True})
+                    self.runtime_games.setdefault(key, {'key': key, 'process': process, 'game_name': details.get('name'), 'stage': '감지됨', 'running': True, 'provisional': True})
             for g in self.runtime_games.values():
                 g['running'] = bool(active & {p.casefold() for p in g.get('processes', [g.get('process', '')])})
             self.refresh_table()

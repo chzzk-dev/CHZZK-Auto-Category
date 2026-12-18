@@ -1197,7 +1197,8 @@ class DiscordAutoMapper:
             if self.category_cache:
                 self.category_cache.put(game_key(selected_game, basename), fingerprint, selected, selected_game)
             if self.observer:
-                self.observer(selected_game, basename, '연결 완료', category_id=selected['categoryId'], category_name=selected['categoryValue'], confidence_label=f"명칭/별칭 검증 완료 · 점수 {selected_match['score']}", verified_at=__import__('datetime').datetime.now().isoformat(timespec='seconds'))
+                self.observer(selected_game, basename, '연결 완료', category_id=selected['categoryId'], category_name=selected['categoryValue'],
+                              category_type=selected.get('categoryType', 'GAME'), confidence_label=f"명칭/별칭 검증 완료 · 점수 {selected_match['score']}", verified_at=__import__('datetime').datetime.now().isoformat(timespec='seconds'))
             source = str(selected.get('_matchSource') or '').strip() or 'Discord 자동 감지'
             game_name = str(selected_game.get('name') or selected.get('_discordName') or '').strip()
             korean = selected_game.get('steam_name_ko', '')
